@@ -1,0 +1,9 @@
+{
+  "id": "paseo-right",
+  "name": "会话概览",
+  "description": "在右侧显示当前会话的工作路径与上下文用量。",
+  "icon": "assets/icon.png",
+  "requirements": {
+    "paseo": ">=0.21.6"
+  }
+}
