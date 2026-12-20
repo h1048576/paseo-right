@@ -7,7 +7,6 @@ import type {
 } from "@getpaseo/plugin/client";
 import { overviewPlacement, readSidebar, type SidebarLayout } from "./layout";
 import { OVERVIEW_PANEL } from "./panel";
-import { isPinned, resetPeek, subscribePinned } from "./pin";
 
 interface Workspace {
   readonly layout: PluginWorkspaceLayout;
@@ -16,7 +15,6 @@ interface Workspace {
   visible: boolean;
   wide: boolean;
   opening: boolean;
-  awaitingFocus: boolean;
   wasOpen: boolean;
   view: SidebarView;
   dismissedFor: string | null;
@@ -50,11 +48,10 @@ function openSidebar(workspace: Workspace, state: SidebarLayout, intent: "reveal
   const placement = overviewPlacement(state);
   if (!placement) return;
   workspace.opening = true;
-  workspace.awaitingFocus = intent === "reveal";
   try {
     workspace.layout.open({ panelId: OVERVIEW_PANEL }, { placement, intent });
   } catch {
-    workspace.awaitingFocus = false;
+    // A workspace can disappear between reading its layout and opening the sidebar.
   } finally {
     workspace.opening = false;
   }
@@ -79,8 +76,6 @@ function sync(workspace: Workspace, state = readSidebar(workspace.layout.get()))
   const previous = workspace.view;
   if (previous.sessionId !== sessionId) {
     workspace.dismissedFor = null;
-    workspace.awaitingFocus = false;
-    resetPeek(workspaceId);
   } else if (workspace.wasOpen && !tab) {
     workspace.dismissedFor = sessionId;
   }
@@ -95,11 +90,6 @@ function sync(workspace: Workspace, state = readSidebar(workspace.layout.get()))
   }
   if (!sessionId) {
     if (tab && workspace.wide) closeOverview(workspace, tab.id);
-    return;
-  }
-  if (!isPinned(workspaceId, sessionId)) {
-    if (tab && state.focusedPaneId === tab.paneId) workspace.awaitingFocus = false;
-    else if (tab && !workspace.awaitingFocus) closeOverview(workspace, tab.id);
     return;
   }
   if (!tab && workspace.wide && workspace.dismissedFor !== sessionId) {
@@ -135,13 +125,6 @@ export function installSidebar(
   let disposed = false;
   let releaseListing = () => {};
   const owned = new Set<string>();
-  const stopPin = subscribePinned((id) => {
-    if (!owned.has(id)) return;
-    const workspace = workspaces.get(id);
-    if (!workspace) return;
-    workspace.dismissedFor = null;
-    sync(workspace);
-  });
 
   const watch = (workspaceId: string) => {
     if (disposed || workspaces.has(workspaceId)) return;
@@ -165,7 +148,6 @@ export function installSidebar(
       visible,
       wide: false,
       opening: false,
-      awaitingFocus: false,
       wasOpen: false,
       view: { sessionId: null, agentId: null, standalone: false },
       dismissedFor: null,
@@ -181,7 +163,6 @@ export function installSidebar(
     const workspace = workspaces.get(workspaceId);
     if (!workspace) return;
     workspaces.delete(workspaceId);
-    resetPeek(workspaceId);
     workspace.stopLayout();
     workspace.registration.remove();
   };
@@ -215,7 +196,6 @@ export function installSidebar(
   return () => {
     disposed = true;
     releaseListing();
-    stopPin();
     for (const workspaceId of owned) unwatch(workspaceId);
   };
 }

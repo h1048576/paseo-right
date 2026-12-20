@@ -1,8 +1,8 @@
-/** 19000 → "19k", 1500000 → "1.5m", 820 → "820": the compact token counts T3Code shows. */
+/** 19000 → "19K", 1500000 → "1.5M", 820 → "820": the compact token counts T3Code shows. */
 export function formatTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "0";
   if (tokens < 999.5) return String(Math.round(tokens));
-  const [value, unit] = tokens < 999_500 ? [tokens / 1000, "k"] : [tokens / 1_000_000, "m"];
+  const [value, unit] = tokens < 999_500 ? [tokens / 1000, "K"] : [tokens / 1_000_000, "M"];
   const text = value < 10 ? value.toFixed(1).replace(/\.0$/, "") : String(Math.round(value));
   return text + unit;
 }

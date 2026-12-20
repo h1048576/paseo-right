@@ -1,4 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { spawnProcess, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
@@ -30,12 +30,9 @@ function fileManager(): Opener {
   return { command: process.platform === "darwin" ? "open" : "xdg-open", args: [] };
 }
 
-/** Where to look for an editor. A Windows path may hold `%VAR%`, and `*` for a name it cannot know. */
 interface EditorInstall {
   /** What it is called on PATH. Windows only takes `<name>.exe`, since a `.cmd` needs a shell. */
   readonly command: string;
-  /** What it is called on PATH on Windows, when that differs. */
-  readonly windowsCommand?: string;
   readonly windows: readonly string[];
   /** What `open -a` calls it, when `/Applications` holds it. */
   readonly mac: string;
@@ -48,23 +45,10 @@ const EDITORS: Record<EditorApp, EditorInstall> = {
     windows: ["%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe", "%ProgramFiles%\\Microsoft VS Code\\Code.exe"],
     mac: "Visual Studio Code",
   },
-  zed: { command: "zed", windows: ["%LOCALAPPDATA%\\Programs\\Zed\\Zed.exe", "%ProgramFiles%\\Zed\\Zed.exe"], mac: "Zed" },
-  goland: {
-    // Toolbox puts `goland64.exe` on PATH under a name of its own.
-    windowsCommand: "goland64",
-    command: "goland",
-    windows: [
-      "%ProgramFiles%\\JetBrains\\GoLand*\\bin\\goland64.exe",
-      "%LOCALAPPDATA%\\Programs\\GoLand\\bin\\goland64.exe",
-      "%LOCALAPPDATA%\\JetBrains\\Toolbox\\apps\\goland\\*\\*\\bin\\goland64.exe",
-    ],
-    mac: "GoLand",
-  },
 };
 
 const isFile = (target: string): Promise<boolean> => stat(target).then((info) => info.isFile(), () => false);
 const exists = (target: string): Promise<boolean> => stat(target).then(() => true, () => false);
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 async function onPath(name: string): Promise<string | null> {
   const directories = [...new Set((process.env.PATH ?? "").split(path.delimiter).filter(Boolean))];
@@ -77,38 +61,17 @@ async function onPath(name: string): Promise<string | null> {
   return null;
 }
 
-/** Walks the segments of a path, taking each `*` as the names in that directory, newest first. */
-async function withWildcards(prefix: string, segments: readonly string[]): Promise<string | null> {
-  const [segment, ...rest] = segments;
-  if (segment === undefined) return (await isFile(prefix)) ? prefix : null;
-  if (!segment.includes("*")) return withWildcards(path.join(prefix, segment), rest);
-  const pattern = new RegExp(`^${segment.split("*").map(escapeRegExp).join(".*")}$`);
-  const names = await readdir(prefix).catch((): string[] => []);
-  for (const name of names.filter((entry) => pattern.test(entry)).sort().reverse()) {
-    const found = await withWildcards(path.join(prefix, name), rest);
-    if (found) return found;
-  }
-  return null;
-}
-
-/** An install path with its `%VAR%` expanded and its `*` resolved. */
-async function windowsInstall(pattern: string): Promise<string | null> {
-  const target = path.normalize(pattern.replace(/%([^%]+)%/g, (_, name: string) => process.env[name] ?? ""));
-  const { root } = path.parse(target);
-  return withWildcards(root, target.slice(root.length).split(path.sep).filter(Boolean));
-}
-
 async function locate(editor: EditorInstall): Promise<Opener | null> {
   if (process.platform === "darwin" && (await exists(`/Applications/${editor.mac}.app`))) {
     return { command: "open", args: ["-a", editor.mac] };
   }
   if (process.platform === "win32") {
     for (const pattern of editor.windows) {
-      const executable = await windowsInstall(pattern);
-      if (executable) return { command: executable, args: [] };
+      const executable = pattern.replace(/%([^%]+)%/g, (_, name: string) => process.env[name] ?? "");
+      if (await isFile(executable)) return { command: executable, args: [] };
     }
   }
-  const name = process.platform === "win32" ? `${editor.windowsCommand ?? editor.command}.exe` : editor.command;
+  const name = process.platform === "win32" ? `${editor.command}.exe` : editor.command;
   const executable = await onPath(name);
   return executable ? { command: executable, args: [] } : null;
 }
@@ -147,18 +110,33 @@ async function resolveDirectory(
   return target === "project" ? workspace?.projectRootPath || null : workspace?.workspaceDirectory ?? null;
 }
 
-function launch(opener: Opener, directory: string): Promise<boolean> {
+function launch(opener: Opener, directory: string, app: OpenApp): Promise<boolean> {
   return new Promise((resolve) => {
+    // Paseo runs its daemon as Node. Electron editors must start in desktop mode.
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
     // No shell: the path is one argument, whatever it contains.
     const child = spawnProcess(opener.command, [...opener.args, directory], {
+      env,
       detached: true,
       stdio: "ignore",
       windowsHide: true,
     });
     child.once("error", () => resolve(false));
-    child.unref();
-    // A missing executable fails on the next tick; a launch that worked reports nothing.
-    setImmediate(() => resolve(true));
+    child.once("spawn", () => {
+      child.unref();
+      if (app === "files") return resolve(true);
+      // A second instance can exit successfully after passing the folder to an existing window.
+      const onExit = (code: number | null) => {
+        clearTimeout(timer);
+        resolve(code === 0);
+      };
+      const timer = setTimeout(() => {
+        child.off("exit", onExit);
+        resolve(true);
+      }, 400);
+      child.once("exit", onExit);
+    });
   });
 }
 
@@ -171,7 +149,7 @@ export default function contribute(server: PluginServerContext) {
     const app: OpenApp = input.app ?? "files";
     const opener = await openerFor(app);
     if (!opener) return { ok: false, error: `没有找到${openAppNames[app]}` };
-    if (!(await launch(opener, directory))) return { ok: false, error: `无法用${openAppNames[app]}打开` };
+    if (!(await launch(opener, directory, app))) return { ok: false, error: `无法用${openAppNames[app]}打开` };
     return { ok: true, path: directory };
   });
   server.handle(listOpenAppsRpc, async (): Promise<AppList> => {

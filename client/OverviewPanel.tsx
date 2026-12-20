@@ -6,7 +6,6 @@ import { useContextUsage, type ContextUsage } from "./agent-watch";
 import { contextLevel, formatTokens, samePath } from "./format";
 import { OVERVIEW_SHARE } from "./layout";
 import { useSidebarView } from "./sidebar";
-import { usePinned } from "./pin";
 import { listOpenAppsRpc, openAppNames, revealPathRpc, type EditorApp, type OpenApp, type RevealTarget } from "../shared/rpc";
 
 const OPEN_LABEL = "在文件资源管理器中打开";
@@ -97,32 +96,15 @@ function contextUsage(usage: ContextUsage | null): { used: number | null; max: n
   return { used, max, percent };
 }
 
-/** Pinned by default: the sidebar stays and follows the session. Unpinned it is a peek that goes away with focus. */
-function PinButton({ colors, workspaceId, sessionId }: { colors: Colors; workspaceId: string; sessionId: string }) {
-  const [pinned, setPinned] = usePinned(workspaceId, sessionId);
-  return (
-    <Pressable
-      onPress={() => setPinned(!pinned)}
-      hitSlop={4}
-      accessibilityRole="button"
-      accessibilityLabel={pinned ? "取消固定" : "固定侧栏"}
-      style={{ padding: 2 }}
-    >
-      <Icon name={pinned ? "Pin" : "PinOff"} size={14} color={pinned ? colors.foreground : colors.foregroundMuted} />
-    </Pressable>
-  );
-}
-
 interface PathRowProps {
   workspaceId: string;
-  sessionId: string;
   agentId: string | null;
   styles: Styles;
   colors: Colors;
   cwd: string;
 }
 
-const PathRow = memo(function PathRow({ styles, colors, workspaceId, sessionId, agentId, cwd }: PathRowProps) {
+const PathRow = memo(function PathRow({ styles, colors, workspaceId, agentId, cwd }: PathRowProps) {
   const toast = useToast();
   const reveal = useRpc(revealPathRpc);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -189,7 +171,6 @@ const PathRow = memo(function PathRow({ styles, colors, workspaceId, sessionId, 
         >
           <Icon name={menuOpen ? "ChevronUp" : "ChevronDown"} size={16} color={colors.foregroundMuted} />
         </Pressable>
-        <PinButton colors={colors} workspaceId={workspaceId} sessionId={sessionId} />
       </View>
       {menuOpen ? (
         <View style={{ marginTop: 4 }}>
@@ -283,7 +264,7 @@ function AgentOverview({ workspaceId, agentId, styles, colors }: Session & { sty
   if (cwd === null) return <Text style={styles.hint}>会话不可用</Text>;
   return (
     <>
-      <PathRow styles={styles} colors={colors} workspaceId={workspaceId} sessionId={agentId} agentId={agentId} cwd={cwd} />
+      <PathRow styles={styles} colors={colors} workspaceId={workspaceId} agentId={agentId} cwd={cwd} />
       <View style={styles.divider} />
       <ContextRow styles={styles} colors={colors} workspaceId={workspaceId} agentId={agentId} />
     </>
@@ -314,7 +295,7 @@ export function OverviewPanel({ theme, layout, workspaceId }: PluginWorkspacePan
         {view?.agentId ? (
           <AgentOverview styles={styles} colors={colors} workspaceId={workspaceId} agentId={view.agentId} />
         ) : view?.sessionId ? (
-          <DraftOverview styles={styles} colors={colors} workspaceId={workspaceId} sessionId={view.sessionId} />
+          <DraftOverview styles={styles} colors={colors} workspaceId={workspaceId} />
         ) : (
           <Text style={styles.hint}>会话不可用</Text>
         )}

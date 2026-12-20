@@ -5,7 +5,7 @@ import { z } from "zod";
 export const revealTargetSchema = z.enum(["cwd", "workspace", "project"]);
 
 /** What opens the directory: the system file manager, or an editor installed where the daemon runs. */
-export const openAppSchema = z.enum(["files", "cursor", "vscode", "zed", "goland"]);
+export const openAppSchema = z.enum(["files", "cursor", "vscode"]);
 /** The editors, in the order the menu lists them. */
 export const editorAppSchema = openAppSchema.exclude(["files"]);
 
@@ -13,8 +13,6 @@ export const openAppNames: Record<OpenApp, string> = {
   files: "文件资源管理器",
   cursor: "Cursor",
   vscode: "VS Code",
-  zed: "Zed",
-  goland: "GoLand",
 };
 
 export const revealPathRpc = defineRpc({

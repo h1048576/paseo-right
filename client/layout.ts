@@ -9,7 +9,6 @@ export interface SidebarLayout {
   readonly tab: PluginLayoutTab | null;
   readonly standalone: boolean;
   readonly strays: readonly string[] | undefined;
-  readonly focusedPaneId: string | null;
   readonly lastPaneId: string | null;
 }
 
@@ -52,7 +51,7 @@ export function readSidebar(state: PluginWorkspaceLayoutState): SidebarLayout {
   current ??= first;
   const agentId = typeof current?.params.agentId === "string" ? current.params.agentId : null;
   const sessionId = current?.panelId === "paseo/draft" ? current.id : agentId;
-  return { sessionId, agentId, tab, standalone, strays, focusedPaneId: state.focusedPaneId, lastPaneId };
+  return { sessionId, agentId, tab, standalone, strays, lastPaneId };
 }
 
 export function overviewPlacement({ lastPaneId }: SidebarLayout): PluginTabPlacement | null {
