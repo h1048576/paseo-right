@@ -24,6 +24,8 @@ interface Workspace {
   attachment: Attachment | null;
   /** Set once the header button rendered here: a wide layout is on screen. Until then nothing opens by itself. */
   wide: boolean;
+  /** A split publishes an empty pane before the same open call inserts the tab. */
+  opening: boolean;
   /** The session the sidebar last showed. */
   shown: string | null;
   /** Whether the sidebar's last closing was this plugin's own, and so not the user putting it away. */
@@ -37,14 +39,20 @@ interface Workspace {
 const workspaces = new Map<string, Workspace>();
 
 function openSidebar(workspace: Workspace, agentId: string, intent: "reveal" | "background"): void {
-  const placement = overviewPlacement(workspace.layout.get());
+  // Keep processing layout notifications for focus and dismissal, but never split recursively.
+  if (workspace.opening) return;
+  const state = workspace.layout.get();
+  const paneId = overviewTab(state)?.paneId;
+  const placement = paneId ? { type: "pane" as const, paneId } : overviewPlacement(state);
   if (!placement) return;
-  // Set first: the layout reports the new tab before `open` returns, and an unfocused peek closes itself.
+  workspace.opening = true;
   workspace.awaitingFocus = intent === "reveal";
   try {
     workspace.layout.open({ panelId: OVERVIEW_PANEL, params: { agentId } }, { placement, intent });
   } catch {
     workspace.awaitingFocus = false;
+  } finally {
+    workspace.opening = false;
   }
 }
 
@@ -145,12 +153,14 @@ export function installSidebar(
       layout: client.workspaceLayout(workspaceId),
       attachment: null,
       wide: false,
+      opening: false,
       shown: null,
       closedByPlugin: false,
       dismissedFor: null,
       awaitingFocus: false,
     };
     workspaces.set(workspaceId, workspace);
+    let visible = currentAgentId(workspace.layout.get()) !== null;
     const registration = client.addHeaderButton({
       id: OVERVIEW_PANEL,
       workspaceId,
@@ -158,12 +168,16 @@ export function installSidebar(
         title: BUTTON_TITLE,
         icon: headerIcon,
         // Only a workspace with an agent chat open has a session to show.
-        visible: currentAgentId(workspace.layout.get()) !== null,
+        visible,
         behavior: { kind: "action", onPress: () => toggleSidebar(workspaceId) },
       },
     });
     const stopLayout = workspace.layout.subscribe(() => {
-      registration.update({ visible: currentAgentId(workspace.layout.get()) !== null });
+      const nextVisible = currentAgentId(workspace.layout.get()) !== null;
+      if (visible !== nextVisible) {
+        visible = nextVisible;
+        registration.update({ visible });
+      }
       sync(workspace);
     });
     workspace.attachment = { registration, stopLayout };
