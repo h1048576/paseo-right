@@ -1,3 +1,4 @@
+import type { ComponentType } from "react";
 import type {
   PluginButtonIconProps,
   PluginButtonRegistration,
@@ -5,10 +6,8 @@ import type {
   PluginWorkspaceLayout,
   PluginWorkspaceLayoutState,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect } from "react";
 import { currentAgentId, overviewPlacement, overviewTab, strayOverviewTabs } from "./layout";
-import { OVERVIEW_ICON } from "./OverviewPanel";
+import { OVERVIEW_PANEL } from "./panel";
 import { isPinned, subscribePinned } from "./pin";
 
 const BUTTON_TITLE = "会话概览";
@@ -40,11 +39,12 @@ const workspaces = new Map<string, Workspace>();
 function openSidebar(workspace: Workspace, agentId: string, intent: "reveal" | "background"): void {
   const placement = overviewPlacement(workspace.layout.get());
   if (!placement) return;
+  // Set first: the layout reports the new tab before `open` returns, and an unfocused peek closes itself.
+  workspace.awaitingFocus = intent === "reveal";
   try {
-    workspace.layout.open({ panelId: "overview", params: { agentId } }, { placement, intent });
-    workspace.awaitingFocus = intent === "reveal";
+    workspace.layout.open({ panelId: OVERVIEW_PANEL, params: { agentId } }, { placement, intent });
   } catch {
-    // The next layout change asks again.
+    workspace.awaitingFocus = false;
   }
 }
 
@@ -100,18 +100,11 @@ function sync(workspace: Workspace): void {
 }
 
 /** The header button rendered in this workspace. On a wide layout, that is when its sidebar opens by itself. */
-function noteHeaderShown(workspace: Workspace, compact: boolean): void {
-  if (workspace.wide === !compact) return;
+export function noteHeaderShown(workspaceId: string, compact: boolean): void {
+  const workspace = workspaces.get(workspaceId);
+  if (!workspace || workspace.wide === !compact) return;
   workspace.wide = !compact;
   sync(workspace);
-}
-
-function HeaderIcon({ workspaceId, layout: host, size, color }: PluginButtonIconProps) {
-  const workspace = workspaces.get(workspaceId);
-  useEffect(() => {
-    if (workspace) noteHeaderShown(workspace, host.compact);
-  }, [workspace, host.compact]);
-  return <Icon name={OVERVIEW_ICON} size={size} color={color} />;
 }
 
 /** The header button and the Command Center item: bring the current session's sidebar up, or put it away. */
@@ -132,7 +125,10 @@ export function toggleSidebar(workspaceId: string): void {
 }
 
 /** Follows every workspace of this host: each session's sidebar is open when pinned, and nothing else decides it. */
-export function installSidebar(client: PluginClientContext): () => void {
+export function installSidebar(
+  client: PluginClientContext,
+  headerIcon: ComponentType<PluginButtonIconProps>,
+): () => void {
   let disposed = false;
   let releaseListing = () => {};
   const stopPin = subscribePinned(() => {
@@ -156,11 +152,11 @@ export function installSidebar(client: PluginClientContext): () => void {
     };
     workspaces.set(workspaceId, workspace);
     const registration = client.addHeaderButton({
-      id: "overview",
+      id: OVERVIEW_PANEL,
       workspaceId,
       button: {
         title: BUTTON_TITLE,
-        icon: HeaderIcon,
+        icon: headerIcon,
         // Only a workspace with an agent chat open has a session to show.
         visible: currentAgentId(workspace.layout.get()) !== null,
         behavior: { kind: "action", onPress: () => toggleSidebar(workspaceId) },

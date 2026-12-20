@@ -4,13 +4,10 @@ import { useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
 import { useAgentSnapshot, type AgentSnapshot } from "./agent-watch";
 import { contextLevel, formatTokens, samePath } from "./format";
-import { rememberOverviewPanel } from "./layout";
+import { rememberOverviewPanel } from "./panel";
 import { usePinned } from "./pin";
 import { listOpenAppsRpc, openAppNames, revealPathRpc, type EditorApp, type OpenApp, type RevealTarget } from "../shared/rpc";
 
-/** The tab, the Command Center item and the header button all carry this glyph. */
-export const OVERVIEW_ICON = "SquareMenu";
-export const OVERVIEW_TITLE = "概览";
 const OPEN_LABEL = "在文件资源管理器中打开";
 
 type Theme = PluginAgentPanelProps["theme"];

@@ -1,19 +1,13 @@
 import type { PluginLayoutTab, PluginTabPlacement, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
+import { layoutPanelId } from "./panel";
 
 const AGENT_PANEL = "paseo/agent";
 
 /** The sidebar's share of the main area when its pane is first created. */
 export const OVERVIEW_SHARE = 0.15;
 
-/** This plugin's panel as the layout names it, `<plugin id>/overview`. The panel corrects it once mounted. */
-let overviewPanelId = "paseo-right/overview";
-
-export function rememberOverviewPanel(panelId: string): void {
-  overviewPanelId = panelId;
-}
-
 function agentIdOf(tab: PluginLayoutTab | undefined): string | null {
-  if (!tab || (tab.panelId !== AGENT_PANEL && tab.panelId !== overviewPanelId)) return null;
+  if (!tab || (tab.panelId !== AGENT_PANEL && tab.panelId !== layoutPanelId())) return null;
   const { agentId } = tab.params;
   return typeof agentId === "string" ? agentId : null;
 }
@@ -38,13 +32,15 @@ function inMainArea(state: PluginWorkspaceLayoutState, tab: PluginLayoutTab): bo
 
 /** The sidebar: the overview's tab, when one is open in a pane of the main area. */
 export function overviewTab(state: PluginWorkspaceLayoutState): PluginLayoutTab | null {
-  return state.tabs.find((tab) => tab.panelId === overviewPanelId && inMainArea(state, tab)) ?? null;
+  const panelId = layoutPanelId();
+  return state.tabs.find((tab) => tab.panelId === panelId && inMainArea(state, tab)) ?? null;
 }
 
 /** Overview tabs that are not the sidebar. Earlier versions left them in the Explorer, one per session. */
 export function strayOverviewTabs(state: PluginWorkspaceLayoutState): readonly PluginLayoutTab[] {
+  const panelId = layoutPanelId();
   const sidebar = overviewTab(state);
-  return state.tabs.filter((tab) => tab.panelId === overviewPanelId && tab !== sidebar);
+  return state.tabs.filter((tab) => tab.panelId === panelId && tab !== sidebar);
 }
 
 /** A new pane at the right end of the main area, which keeps it before the Explorer. */
