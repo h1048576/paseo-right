@@ -1,9 +1,12 @@
-import type { PluginLayoutTab, PluginWorkspaceLayout, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
+import type { PluginLayoutTab, PluginTabPlacement, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 
 const AGENT_PANEL = "paseo/agent";
 
-/** This plugin's panel as the layout names it, `<plugin id>/overview`. The panel reports it once mounted. */
-let overviewPanelId: string | null = null;
+/** The sidebar's share of the main area when its pane is first created. */
+export const OVERVIEW_SHARE = 0.15;
+
+/** This plugin's panel as the layout names it, `<plugin id>/overview`. The panel corrects it once mounted. */
+let overviewPanelId = "paseo-right/overview";
 
 export function rememberOverviewPanel(panelId: string): void {
   overviewPanelId = panelId;
@@ -29,14 +32,24 @@ export function currentAgentId(state: PluginWorkspaceLayoutState): string | null
   return agentIdOf(open);
 }
 
-/** Shows the session's overview in the Explorer. Pressing again while it is what the Explorer shows puts the sidebar away. */
-export function toggleOverview(layout: PluginWorkspaceLayout, agentId: string): void {
-  const state = layout.get();
-  const explorer = state.panes.find((pane) => pane.kind === "explorer");
-  const shown = explorer ? state.tabs.find((tab) => tab.id === explorer.activeTabId) : undefined;
-  if (shown && shown.panelId === overviewPanelId && shown.params.agentId === agentId) {
-    layout.explorer.hide();
-    return;
-  }
-  layout.open({ panelId: overviewPanelId ?? "overview", params: { agentId } }, { placement: { type: "explorer" } });
+function inMainArea(state: PluginWorkspaceLayoutState, tab: PluginLayoutTab): boolean {
+  return tab.paneId !== null && state.panes.some((pane) => pane.id === tab.paneId && pane.kind === "main");
+}
+
+/** The sidebar: the overview's tab, when one is open in a pane of the main area. */
+export function overviewTab(state: PluginWorkspaceLayoutState): PluginLayoutTab | null {
+  return state.tabs.find((tab) => tab.panelId === overviewPanelId && inMainArea(state, tab)) ?? null;
+}
+
+/** Overview tabs that are not the sidebar. Earlier versions left them in the Explorer, one per session. */
+export function strayOverviewTabs(state: PluginWorkspaceLayoutState): readonly PluginLayoutTab[] {
+  const sidebar = overviewTab(state);
+  return state.tabs.filter((tab) => tab.panelId === overviewPanelId && tab !== sidebar);
+}
+
+/** A new pane at the right end of the main area, which keeps it before the Explorer. */
+export function overviewPlacement(state: PluginWorkspaceLayoutState): PluginTabPlacement | null {
+  const mainPanes = state.panes.filter((pane) => pane.kind === "main");
+  const last = mainPanes[mainPanes.length - 1];
+  return last ? { type: "split", paneId: last.id, side: "right", size: OVERVIEW_SHARE } : null;
 }

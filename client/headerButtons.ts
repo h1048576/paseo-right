@@ -20,7 +20,7 @@ export function installHeaderButtons(client: PluginClientContext): () => void {
       workspaceId,
       button: {
         title: "会话概览",
-        icon: "PanelRight",
+        icon: "SquareMenu",
         visible: currentAgentId(layout.get()) !== null,
         behavior: {
           kind: "action",
