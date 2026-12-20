@@ -12,12 +12,11 @@ function HeaderIcon({ workspaceId, layout, size, color }: PluginButtonIconProps)
 }
 
 export default function contribute(client: PluginClientContext) {
-  const removePanel = client.addAgentPanel({
+  const removePanel = client.addWorkspacePanel({
     id: OVERVIEW_PANEL,
     title: OVERVIEW_TITLE,
     icon: OVERVIEW_ICON,
-    // One tab for the workspace, always in a pane of its own: it shows whichever session is current.
-    identity: () => OVERVIEW_PANEL,
+    // A draft has a tab ID but no agent yet. Keep the same view when its first message is sent.
     locations: ["workspace"],
     Component: OverviewPanel,
   });

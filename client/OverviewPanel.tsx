@@ -1,10 +1,11 @@
-import { useAgent, usePaseo, useRpc, useWorkspace, useWorkspaceLayout, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import { useAgent, usePaseo, useRpc, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from "react-native";
-import { useAgentSnapshot, type AgentSnapshot } from "./agent-watch";
+import { useContextUsage, type ContextUsage } from "./agent-watch";
 import { contextLevel, formatTokens, samePath } from "./format";
-import { rememberOverviewPanel } from "./panel";
+import { OVERVIEW_SHARE } from "./layout";
+import { useSidebarView } from "./sidebar";
 import { usePinned } from "./pin";
 import { listOpenAppsRpc, openAppNames, revealPathRpc, type EditorApp, type OpenApp, type RevealTarget } from "../shared/rpc";
 
@@ -16,11 +17,14 @@ const SIDEBAR_STYLE = `
     > :first-child:has([data-testid="workspace-tabs-row"]) {
     display: none !important;
   }
+  [data-testid="split-group-child"]:has(> * > [data-testid^="workspace-pane-"] [data-testid="paseo-right-standalone"]) {
+    flex-grow: ${OVERVIEW_SHARE};
+  }
 `;
 
-type Theme = PluginAgentPanelProps["theme"];
+type Theme = PluginWorkspacePanelProps["theme"];
 type Colors = Theme["colors"];
-type Usage = AgentSnapshot["lastUsage"];
+type Session = { workspaceId: string; agentId: string };
 
 interface Styles {
   root: ViewStyle;
@@ -67,7 +71,6 @@ function useStyles(theme: Theme, compact: boolean): Styles {
 
 interface OtherDirectory {
   readonly target: RevealTarget;
-  readonly path: string;
   readonly label: string;
 }
 
@@ -75,10 +78,10 @@ interface OtherDirectory {
 function otherDirectories(cwd: string, workspaceDirectory: string, projectRootPath: string): readonly OtherDirectory[] {
   const others: OtherDirectory[] = [];
   if (workspaceDirectory && !samePath(workspaceDirectory, cwd)) {
-    others.push({ target: "workspace", path: workspaceDirectory, label: "打开工作区目录" });
+    others.push({ target: "workspace", label: "打开工作区目录" });
   }
   if (projectRootPath && !samePath(projectRootPath, cwd) && !samePath(projectRootPath, workspaceDirectory)) {
-    others.push({ target: "project", path: projectRootPath, label: "打开项目根目录" });
+    others.push({ target: "project", label: "打开项目根目录" });
   }
   return others;
 }
@@ -87,7 +90,7 @@ const nonNegative = (value: number | undefined): number | null =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 
 /** The two numbers T3Code shows: tokens in the context window, and the window's size. */
-function contextUsage(usage: Usage | undefined): { used: number | null; max: number | null; percent: number | null } {
+function contextUsage(usage: ContextUsage | null): { used: number | null; max: number | null; percent: number | null } {
   const used = nonNegative(usage?.contextWindowUsedTokens);
   const max = nonNegative(usage?.contextWindowMaxTokens);
   const percent = used !== null && max !== null && max > 0 ? Math.min(100, (used / max) * 100) : null;
@@ -95,8 +98,8 @@ function contextUsage(usage: Usage | undefined): { used: number | null; max: num
 }
 
 /** Pinned by default: the sidebar stays and follows the session. Unpinned it is a peek that goes away with focus. */
-function PinButton({ colors }: { colors: Colors }) {
-  const [pinned, setPinned] = usePinned();
+function PinButton({ colors, workspaceId, sessionId }: { colors: Colors; workspaceId: string; sessionId: string }) {
+  const [pinned, setPinned] = usePinned(workspaceId, sessionId);
   return (
     <Pressable
       onPress={() => setPinned(!pinned)}
@@ -111,26 +114,39 @@ function PinButton({ colors }: { colors: Colors }) {
 }
 
 interface PathRowProps {
+  workspaceId: string;
+  sessionId: string;
+  agentId: string | null;
   styles: Styles;
   colors: Colors;
-  agentId: string;
   cwd: string;
-  others: readonly OtherDirectory[];
-  /** The editors found where the daemon runs, which is where the folder opens. */
-  editors: readonly EditorApp[];
 }
 
-function PathRow({ styles, colors, agentId, cwd, others, editors }: PathRowProps) {
+const PathRow = memo(function PathRow({ styles, colors, workspaceId, sessionId, agentId, cwd }: PathRowProps) {
   const toast = useToast();
   const reveal = useRpc(revealPathRpc);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const listApps = useRpc(listOpenAppsRpc);
+  const [editors, setEditors] = useState<readonly EditorApp[] | null>(null);
+  const loading = useRef(false);
+
+  const toggleMenu = () => {
+    setMenuOpen(!menuOpen);
+    if (menuOpen || editors || loading.current) return;
+    loading.current = true;
+    void listApps({}).then(
+      (result) => setEditors(result.apps),
+      () => toast.error("无法获取编辑器列表"),
+    ).finally(() => { loading.current = false; });
+  };
 
   const openDirectory = async (target: RevealTarget, app: OpenApp = "files") => {
     setMenuOpen(false);
     setBusy(true);
     try {
-      const result = await reveal({ agentId, target, app });
+      const source = agentId ? { agentId } : { workspaceId };
+      const result = await reveal({ ...source, target, app });
       if (!result.ok) toast.error(result.error);
     } catch {
       toast.error("无法打开目录");
@@ -165,7 +181,7 @@ function PathRow({ styles, colors, agentId, cwd, others, editors }: PathRowProps
           </Text>
         </Pressable>
         <Pressable
-          onPress={() => setMenuOpen((value) => !value)}
+          onPress={toggleMenu}
           hitSlop={4}
           accessibilityRole="button"
           accessibilityLabel="更多路径操作"
@@ -173,11 +189,11 @@ function PathRow({ styles, colors, agentId, cwd, others, editors }: PathRowProps
         >
           <Icon name={menuOpen ? "ChevronUp" : "ChevronDown"} size={16} color={colors.foregroundMuted} />
         </Pressable>
-        <PinButton colors={colors} />
+        <PinButton colors={colors} workspaceId={workspaceId} sessionId={sessionId} />
       </View>
       {menuOpen ? (
         <View style={{ marginTop: 4 }}>
-          {editors.map((app) => (
+          {editors?.map((app) => (
             <Pressable
               key={app}
               disabled={busy}
@@ -193,27 +209,44 @@ function PathRow({ styles, colors, agentId, cwd, others, editors }: PathRowProps
             <Icon name="Copy" size={14} color={colors.foregroundMuted} />
             <Text style={styles.hint}>复制路径</Text>
           </Pressable>
-          {others.map((other) => (
-            <Pressable
-              key={other.target}
-              disabled={busy}
-              onPress={() => void openDirectory(other.target)}
-              accessibilityRole="button"
-              style={styles.menuItem}
-            >
-              <Icon name="FolderOpen" size={14} color={colors.foregroundMuted} />
-              <Text style={styles.hint} numberOfLines={1}>
-                {other.label}
-              </Text>
-            </Pressable>
-          ))}
+          <OtherDirectories {...{ workspaceId, cwd, colors, styles, busy, openDirectory }} />
         </View>
       ) : null}
     </View>
   );
+});
+
+function OtherDirectories({ workspaceId, cwd, colors, styles, busy, openDirectory }: {
+  workspaceId: string;
+  cwd: string;
+  colors: Colors;
+  styles: Styles;
+  busy: boolean;
+  openDirectory(target: RevealTarget): Promise<void>;
+}) {
+  const workspace = useWorkspace(workspaceId, ({ directory, projectRootPath }) => ({ directory, projectRootPath }));
+  return otherDirectories(cwd, workspace?.directory ?? "", workspace?.projectRootPath ?? "").map((other) => (
+    <Pressable
+      key={other.target}
+      disabled={busy}
+      onPress={() => void openDirectory(other.target)}
+      accessibilityRole="button"
+      style={styles.menuItem}
+    >
+      <Icon name="FolderOpen" size={14} color={colors.foregroundMuted} />
+      <Text style={styles.hint} numberOfLines={1}>
+        {other.label}
+      </Text>
+    </Pressable>
+  ));
 }
 
-function ContextRow({ styles, colors, usage }: { styles: Styles; colors: Colors; usage: Usage | undefined }) {
+const ContextRow = memo(function ContextRow({ styles, colors, workspaceId, agentId }: Session & { styles: Styles; colors: Colors }) {
+  const usage = useContextUsage(usePaseo(), workspaceId, agentId);
+  return <UsageRow styles={styles} colors={colors} usage={usage} />;
+});
+
+function UsageRow({ styles, colors, usage }: { styles: Styles; colors: Colors; usage: ContextUsage | null }) {
   const { used, max, percent } = contextUsage(usage);
   const level = percent === null ? null : contextLevel(percent);
   const fill =
@@ -245,61 +278,47 @@ function ContextRow({ styles, colors, usage }: { styles: Styles; colors: Colors;
   );
 }
 
-export function OverviewPanel({ theme, layout, workspaceId, params, tab }: PluginAgentPanelProps) {
+function AgentOverview({ workspaceId, agentId, styles, colors }: Session & { styles: Styles; colors: Colors }) {
+  const cwd = useAgent(agentId, (agent) => agent.cwd);
+  if (cwd === null) return <Text style={styles.hint}>会话不可用</Text>;
+  return (
+    <>
+      <PathRow styles={styles} colors={colors} workspaceId={workspaceId} sessionId={agentId} agentId={agentId} cwd={cwd} />
+      <View style={styles.divider} />
+      <ContextRow styles={styles} colors={colors} workspaceId={workspaceId} agentId={agentId} />
+    </>
+  );
+}
+
+function DraftOverview(props: Omit<PathRowProps, "agentId" | "cwd">) {
+  const directory = useWorkspace(props.workspaceId, (workspace) => workspace.directory);
+  return (
+    <>
+      <PathRow {...props} agentId={null} cwd={directory ?? ""} />
+      <View style={props.styles.divider} />
+      <UsageRow styles={props.styles} colors={props.colors} usage={null} />
+    </>
+  );
+}
+
+export function OverviewPanel({ theme, layout, workspaceId }: PluginWorkspacePanelProps) {
   const { colors } = theme;
   const styles = useStyles(theme, layout.compact);
-  const agentId = params.agentId;
-  const agent = useAgent(agentId, ({ id, cwd }) => ({ id, cwd }));
-  const workspace = useWorkspace(workspaceId, ({ directory, projectRootPath }) => ({ directory, projectRootPath }));
-  const usage = useAgentSnapshot(usePaseo(), workspaceId, agentId)?.lastUsage;
-  const standalone = useWorkspaceLayout(workspaceId, (state) =>
-    state.panes.some((pane) => pane.kind === "main" && pane.tabIds.length === 1 && pane.tabIds[0] === tab.id),
-  );
-  const hideTabs = Platform.OS === "web" && !layout.compact && standalone;
-
-  // Tells the rest of the plugin how the layout names this panel, as `<plugin id>/overview`.
-  const panelId = useWorkspaceLayout(workspaceId, (state) =>
-    state.tabs.find((item) => item.id === tab.id)?.panelId ?? null,
-  );
-  useEffect(() => {
-    if (panelId) rememberOverviewPanel(panelId);
-  }, [panelId]);
-
-  // Which editors there are is a fact about the machine the daemon runs on, read once per mount.
-  const listApps = useRpc(listOpenAppsRpc);
-  const [editors, setEditors] = useState<readonly EditorApp[]>([]);
-  useEffect(() => {
-    let current = true;
-    void listApps({}).then(
-      (result) => {
-        if (current) setEditors(result.apps);
-      },
-      () => {},
-    );
-    return () => {
-      current = false;
-    };
-  }, [listApps]);
+  const view = useSidebarView(workspaceId);
+  const hideTabs = Platform.OS === "web" && !layout.compact && view?.standalone;
 
   return (
     <View style={styles.root} testID={hideTabs ? "paseo-right-standalone" : undefined}>
       {hideTabs ? <style>{SIDEBAR_STYLE}</style> : null}
-      {agent ? (
-        <ScrollView contentContainerStyle={styles.content}>
-          <PathRow
-            styles={styles}
-            colors={colors}
-            agentId={agent.id}
-            cwd={agent.cwd}
-            others={otherDirectories(agent.cwd, workspace?.directory ?? "", workspace?.projectRootPath ?? "")}
-            editors={editors}
-          />
-          <View style={styles.divider} />
-          <ContextRow styles={styles} colors={colors} usage={usage} />
-        </ScrollView>
-      ) : (
-        <Text style={[styles.hint, { padding: 12 }]}>会话不可用</Text>
-      )}
+      <ScrollView contentContainerStyle={styles.content}>
+        {view?.agentId ? (
+          <AgentOverview styles={styles} colors={colors} workspaceId={workspaceId} agentId={view.agentId} />
+        ) : view?.sessionId ? (
+          <DraftOverview styles={styles} colors={colors} workspaceId={workspaceId} sessionId={view.sessionId} />
+        ) : (
+          <Text style={styles.hint}>会话不可用</Text>
+        )}
+      </ScrollView>
     </View>
   );
 }

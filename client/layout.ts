@@ -1,51 +1,60 @@
 import type { PluginLayoutTab, PluginTabPlacement, PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
-import { layoutPanelId } from "./panel";
+import { LEGACY_ID, SIDEBAR_ID } from "./panel";
 
-const AGENT_PANEL = "paseo/agent";
-
-/** The sidebar's share of the main area when its pane is first created. */
 export const OVERVIEW_SHARE = 0.15;
 
-function agentIdOf(tab: PluginLayoutTab | undefined): string | null {
-  if (!tab || (tab.panelId !== AGENT_PANEL && tab.panelId !== layoutPanelId())) return null;
-  const { agentId } = tab.params;
-  return typeof agentId === "string" ? agentId : null;
+export interface SidebarLayout {
+  readonly sessionId: string | null;
+  readonly agentId: string | null;
+  readonly tab: PluginLayoutTab | null;
+  readonly standalone: boolean;
+  readonly strays: readonly string[] | undefined;
+  readonly focusedPaneId: string | null;
+  readonly lastPaneId: string | null;
 }
 
-/** The session the user is looking at: the focused agent chat, else the first one open in this workspace. */
-export function currentAgentId(state: PluginWorkspaceLayoutState): string | null {
-  const focused = agentIdOf(state.tabs.find((tab) => tab.id === state.focusedTabId));
-  if (focused) return focused;
-  const mainPanes = state.panes.filter((pane) => pane.kind === "main");
-  for (const pane of mainPanes) {
-    const active = agentIdOf(state.tabs.find((tab) => tab.id === pane.activeTabId));
-    if (active) return active;
+/** Resolve the focused chat first, then active chats in pane order, then any open chat. */
+export function readSidebar(state: PluginWorkspaceLayoutState): SidebarLayout {
+  let tab: PluginLayoutTab | null = null;
+  let standalone = false;
+  let strays: string[] | undefined;
+  let lastPaneId: string | null = null;
+  let current: PluginLayoutTab | undefined;
+  let first: PluginLayoutTab | undefined;
+  let chats: Map<string, PluginLayoutTab> | undefined;
+
+  for (const item of state.tabs) {
+    if (item.panelId === SIDEBAR_ID || item.panelId === LEGACY_ID) {
+      const pane = item.panelId === SIDEBAR_ID && !tab && state.panes.find((p) => p.id === item.paneId);
+      if (pane && pane.kind === "main") {
+        tab = item;
+        standalone = pane.tabIds.length === 1;
+      } else {
+        (strays ??= []).push(item.id);
+      }
+    } else if (!current && (item.panelId === "paseo/agent" || item.panelId === "paseo/draft")) {
+      if (item.id === state.focusedTabId) current = item;
+      else if (item.paneId) (chats ??= new Map()).set(item.id, item);
+    }
   }
-  const paneIds = new Set(mainPanes.map((pane) => pane.id));
-  const open = state.tabs.find((tab) => tab.paneId !== null && paneIds.has(tab.paneId) && agentIdOf(tab) !== null);
-  return agentIdOf(open);
+  for (const pane of state.panes) {
+    if (pane.kind !== "main") continue;
+    lastPaneId = pane.id;
+    if (current || !chats) continue;
+    if (pane.activeTabId) current = chats.get(pane.activeTabId);
+    if (!current && !first) {
+      for (const id of pane.tabIds) {
+        first = chats.get(id);
+        if (first) break;
+      }
+    }
+  }
+  current ??= first;
+  const agentId = typeof current?.params.agentId === "string" ? current.params.agentId : null;
+  const sessionId = current?.panelId === "paseo/draft" ? current.id : agentId;
+  return { sessionId, agentId, tab, standalone, strays, focusedPaneId: state.focusedPaneId, lastPaneId };
 }
 
-function inMainArea(state: PluginWorkspaceLayoutState, tab: PluginLayoutTab): boolean {
-  return tab.paneId !== null && state.panes.some((pane) => pane.id === tab.paneId && pane.kind === "main");
-}
-
-/** The sidebar: the overview's tab, when one is open in a pane of the main area. */
-export function overviewTab(state: PluginWorkspaceLayoutState): PluginLayoutTab | null {
-  const panelId = layoutPanelId();
-  return state.tabs.find((tab) => tab.panelId === panelId && inMainArea(state, tab)) ?? null;
-}
-
-/** Overview tabs that are not the sidebar. Earlier versions left them in the Explorer, one per session. */
-export function strayOverviewTabs(state: PluginWorkspaceLayoutState): readonly PluginLayoutTab[] {
-  const panelId = layoutPanelId();
-  const sidebar = overviewTab(state);
-  return state.tabs.filter((tab) => tab.panelId === panelId && tab !== sidebar);
-}
-
-/** A new pane at the right end of the main area, which keeps it before the Explorer. */
-export function overviewPlacement(state: PluginWorkspaceLayoutState): PluginTabPlacement | null {
-  const mainPanes = state.panes.filter((pane) => pane.kind === "main");
-  const last = mainPanes[mainPanes.length - 1];
-  return last ? { type: "split", paneId: last.id, side: "right", size: OVERVIEW_SHARE } : null;
+export function overviewPlacement({ lastPaneId }: SidebarLayout): PluginTabPlacement | null {
+  return lastPaneId ? { type: "split", paneId: lastPaneId, side: "right", size: OVERVIEW_SHARE } : null;
 }

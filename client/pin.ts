@@ -1,60 +1,31 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
-const STORAGE_KEY = "paseo-right:pinned";
+// A peek belongs only to the current session. Never persist it as the default for new chats.
+const peeks = new Map<string, string>();
+const listeners = new Set<(workspaceId: string) => void>();
 
-interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
+export function isPinned(workspaceId: string, sessionId: string): boolean {
+  return peeks.get(workspaceId) !== sessionId;
 }
 
-function isStorage(value: unknown): value is StorageLike {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "getItem" in value &&
-    "setItem" in value &&
-    typeof value.getItem === "function" &&
-    typeof value.setItem === "function"
-  );
+export function resetPeek(workspaceId: string): void {
+  peeks.delete(workspaceId);
 }
 
-// Absent on a native app. There the choice then lasts for this app session.
-const candidate: unknown = Reflect.get(globalThis, "localStorage");
-const storage = isStorage(candidate) ? candidate : undefined;
-
-function read(): boolean {
-  try {
-    return storage?.getItem(STORAGE_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
-
-let pinned = read();
-const listeners = new Set<() => void>();
-
-/** Pinned, the sidebar stays open and follows the session. Unpinned, it is a peek that closes when focus leaves it. */
-export function isPinned(): boolean {
-  return pinned;
-}
-
-export function setPinned(next: boolean): void {
-  pinned = next;
-  try {
-    storage?.setItem(STORAGE_KEY, next ? "1" : "0");
-  } catch {
-    // Storage that cannot be written still leaves the choice for this app session.
-  }
-  for (const listener of listeners) listener();
-}
-
-export function subscribePinned(listener: () => void): () => void {
+export function subscribePinned(listener: (workspaceId: string) => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
 }
 
-export function usePinned(): readonly [boolean, (next: boolean) => void] {
-  return [useSyncExternalStore(subscribePinned, isPinned), setPinned] as const;
+export function usePinned(workspaceId: string, sessionId: string): readonly [boolean, (next: boolean) => void] {
+  const read = useCallback(() => isPinned(workspaceId, sessionId), [workspaceId, sessionId]);
+  const setPinned = (next: boolean) => {
+    if (read() === next) return;
+    if (next) resetPeek(workspaceId);
+    else peeks.set(workspaceId, sessionId);
+    for (const listener of listeners) listener(workspaceId);
+  };
+  return [useSyncExternalStore(subscribePinned, read, read), setPinned];
 }

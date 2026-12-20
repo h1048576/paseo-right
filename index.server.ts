@@ -67,10 +67,12 @@ const exists = (target: string): Promise<boolean> => stat(target).then(() => tru
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 async function onPath(name: string): Promise<string | null> {
-  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (!directory) continue;
-    const candidate = path.join(directory, name);
-    if (await isFile(candidate)) return candidate;
+  const directories = [...new Set((process.env.PATH ?? "").split(path.delimiter).filter(Boolean))];
+  // Bound concurrent filesystem work while preserving PATH precedence.
+  for (let i = 0; i < directories.length; i += 8) {
+    const batch = directories.slice(i, i + 8).map((directory) => path.join(directory, name));
+    const index = (await Promise.all(batch.map(isFile))).indexOf(true);
+    if (index >= 0) return batch[index] ?? null;
   }
   return null;
 }
@@ -112,25 +114,37 @@ async function locate(editor: EditorInstall): Promise<Opener | null> {
 }
 
 // What was found is found for good. What was missing is looked for again, in case it is installed later.
-const located = new Map<EditorApp, Promise<Opener>>();
+const located = new Map<EditorApp, Promise<Opener | null>>();
 
 async function openerFor(app: OpenApp): Promise<Opener | null> {
   if (app === "files") return fileManager();
-  const found = located.get(app) ?? locate(EDITORS[app]).catch(() => null);
+  const pending = located.get(app);
+  if (pending) return pending;
+  const found = locate(EDITORS[app]).catch(() => null);
+  located.set(app, found);
   const opener = await found;
-  if (opener) located.set(app, Promise.resolve(opener));
+  if (!opener) located.delete(app);
   return opener;
 }
 
 /** Reads the daemon's own records, so the path that opens is the one the agent really runs in. */
-async function resolveDirectory(paseo: Paseo, agentId: string, target: RevealTarget): Promise<string | null> {
-  const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
-  if (!agent?.cwd) return null;
-  if (target === "cwd") return agent.cwd;
-  if (!agent.workspaceId) return null;
-  const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh();
-  if (target === "workspace") return workspace?.workspaceDirectory ?? null;
-  return workspace?.projectRootPath || null;
+async function resolveDirectory(
+  paseo: Paseo,
+  source: { agentId: string } | { workspaceId: string },
+  target: RevealTarget,
+): Promise<string | null> {
+  let workspaceId: string;
+  if ("agentId" in source) {
+    const agent = (await paseo.agents.ref(source.agentId).refresh())?.agent;
+    if (!agent?.cwd) return null;
+    if (target === "cwd") return agent.cwd;
+    if (!agent.workspaceId) return null;
+    workspaceId = agent.workspaceId;
+  } else {
+    workspaceId = source.workspaceId;
+  }
+  const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+  return target === "project" ? workspace?.projectRootPath || null : workspace?.workspaceDirectory ?? null;
 }
 
 function launch(opener: Opener, directory: string): Promise<boolean> {
@@ -150,7 +164,7 @@ function launch(opener: Opener, directory: string): Promise<boolean> {
 
 export default function contribute(server: PluginServerContext) {
   server.handle(revealPathRpc, async (input, { paseo }): Promise<RevealResult> => {
-    const directory = await resolveDirectory(paseo, input.agentId, input.target).catch(() => null);
+    const directory = await resolveDirectory(paseo, input, input.target).catch(() => null);
     if (!directory) return { ok: false, error: "找不到这个会话的目录" };
     const isDirectory = await stat(directory).then((info) => info.isDirectory(), () => false);
     if (!path.isAbsolute(directory) || !isDirectory) return { ok: false, error: `目录不存在：${directory}` };

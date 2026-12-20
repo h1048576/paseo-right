@@ -20,11 +20,13 @@ export const openAppNames: Record<OpenApp, string> = {
 export const revealPathRpc = defineRpc({
   name: "paseo-right.reveal-path",
   input: z.object({
-    agentId: z.string().trim().min(1),
     target: revealTargetSchema,
     // The file manager, when left out.
     app: openAppSchema.optional(),
-  }),
+  }).and(z.union([
+    z.object({ agentId: z.string().trim().min(1) }),
+    z.object({ workspaceId: z.string().trim().min(1) }),
+  ])),
   output: z.discriminatedUnion("ok", [
     z.object({ ok: z.literal(true), path: z.string() }),
     z.object({ ok: z.literal(false), error: z.string() }),

@@ -1,54 +1,58 @@
-import type { ComponentType } from "react";
+import { useCallback, useSyncExternalStore, type ComponentType } from "react";
 import type {
   PluginButtonIconProps,
   PluginButtonRegistration,
   PluginClientContext,
   PluginWorkspaceLayout,
-  PluginWorkspaceLayoutState,
 } from "@getpaseo/plugin/client";
-import { currentAgentId, overviewPlacement, overviewTab, strayOverviewTabs } from "./layout";
+import { overviewPlacement, readSidebar, type SidebarLayout } from "./layout";
 import { OVERVIEW_PANEL } from "./panel";
-import { isPinned, subscribePinned } from "./pin";
+import { isPinned, resetPeek, subscribePinned } from "./pin";
 
-const BUTTON_TITLE = "会话概览";
-
-interface Attachment {
-  readonly registration: PluginButtonRegistration;
-  readonly stopLayout: () => void;
-}
-
-/** What the plugin remembers about one workspace's sidebar between layout changes. */
 interface Workspace {
   readonly layout: PluginWorkspaceLayout;
-  /** The header button, with what keeps it in step with the layout. */
-  attachment: Attachment | null;
-  /** Set once the header button rendered here: a wide layout is on screen. Until then nothing opens by itself. */
+  readonly registration: PluginButtonRegistration;
+  stopLayout: () => void;
+  visible: boolean;
   wide: boolean;
-  /** A split publishes an empty pane before the same open call inserts the tab. */
   opening: boolean;
-  /** The session the sidebar last showed. */
-  shown: string | null;
-  /** Whether the sidebar's last closing was this plugin's own, and so not the user putting it away. */
-  closedByPlugin: boolean;
-  /** The session whose sidebar the user closed. It opens again once they move to another session. */
-  dismissedFor: string | null;
-  /** A peek just opened waits for its pane to take focus before focus leaving closes it. */
   awaitingFocus: boolean;
+  wasOpen: boolean;
+  view: SidebarView;
+  dismissedFor: string | null;
 }
 
 const workspaces = new Map<string, Workspace>();
 
-function openSidebar(workspace: Workspace, agentId: string, intent: "reveal" | "background"): void {
-  // Keep processing layout notifications for focus and dismissal, but never split recursively.
-  if (workspace.opening) return;
-  const state = workspace.layout.get();
-  const paneId = overviewTab(state)?.paneId;
-  const placement = paneId ? { type: "pane" as const, paneId } : overviewPlacement(state);
+type SidebarView = Pick<SidebarLayout, "sessionId" | "agentId" | "standalone">;
+const listeners = new Map<string, Set<() => void>>();
+
+export function useSidebarView(workspaceId: string) {
+  const subscribe = useCallback((listener: () => void) => {
+    let group = listeners.get(workspaceId);
+    if (!group) {
+      group = new Set();
+      listeners.set(workspaceId, group);
+    }
+    group.add(listener);
+    return () => {
+      group.delete(listener);
+      if (!group.size) listeners.delete(workspaceId);
+    };
+  }, [workspaceId]);
+  const read = () => workspaces.get(workspaceId)?.view;
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+function openSidebar(workspace: Workspace, state: SidebarLayout, intent: "reveal" | "background"): void {
+  // Paseo publishes the empty split synchronously, before inserting the tab.
+  if (workspace.opening || !state.sessionId || state.tab) return;
+  const placement = overviewPlacement(state);
   if (!placement) return;
   workspace.opening = true;
   workspace.awaitingFocus = intent === "reveal";
   try {
-    workspace.layout.open({ panelId: OVERVIEW_PANEL, params: { agentId } }, { placement, intent });
+    workspace.layout.open({ panelId: OVERVIEW_PANEL }, { placement, intent });
   } catch {
     workspace.awaitingFocus = false;
   } finally {
@@ -56,58 +60,53 @@ function openSidebar(workspace: Workspace, agentId: string, intent: "reveal" | "
   }
 }
 
-/** Closes the tab, and with it a pane that held nothing else. */
-function closeSidebar(workspace: Workspace, state: PluginWorkspaceLayoutState, tabId: string): void {
-  const pane = state.panes.find((item) => item.tabIds.includes(tabId));
+function closeOverview(workspace: Workspace, tabId: string): void {
   try {
-    if (pane?.tabIds.length === 1) workspace.layout.closePane(pane.id);
-    else workspace.layout.close(tabId);
+    // Closing the last tab collapses its split. closePane would ask to close every tab.
+    workspace.layout.close(tabId);
   } catch {
-    // The next layout change asks again.
+    // The workspace may already be gone.
   }
 }
 
-function hide(workspace: Workspace, state: PluginWorkspaceLayoutState, tabId: string): void {
-  workspace.closedByPlugin = true;
-  workspace.shown = null;
-  closeSidebar(workspace, state, tabId);
-}
-
-/** Brings the sidebar in line with the pin state and the current session. What it changes runs it again. */
-function sync(workspace: Workspace): void {
-  const state = workspace.layout.get();
-  // Earlier versions left their tabs in the Explorer. Those go, so the sidebar is the one overview.
-  const strays = strayOverviewTabs(state);
-  if (strays.length) {
-    for (const tab of strays) closeSidebar(workspace, state, tab.id);
+function sync(workspace: Workspace, state = readSidebar(workspace.layout.get())): void {
+  const { sessionId, agentId, standalone, tab, strays } = state;
+  const workspaceId = workspace.layout.workspaceId;
+  if (workspace.visible !== (sessionId !== null)) {
+    workspace.visible = sessionId !== null;
+    workspace.registration.update({ visible: workspace.visible });
+  }
+  const previous = workspace.view;
+  if (previous.sessionId !== sessionId) {
+    workspace.dismissedFor = null;
+    workspace.awaitingFocus = false;
+    resetPeek(workspaceId);
+  } else if (workspace.wasOpen && !tab) {
+    workspace.dismissedFor = sessionId;
+  }
+  workspace.wasOpen = !!tab;
+  if (previous.sessionId !== sessionId || previous.agentId !== agentId || previous.standalone !== standalone) {
+    workspace.view = { sessionId, agentId, standalone };
+    listeners.get(workspaceId)?.forEach((notify) => notify());
+  }
+  if (strays && workspace.wide) {
+    for (const id of strays) closeOverview(workspace, id);
     return;
   }
-  const tab = overviewTab(state);
-  const shown = typeof tab?.params.agentId === "string" ? tab.params.agentId : null;
-  // A sidebar that went away by itself was closed by the user. It stays closed for that session.
-  if (!tab && workspace.shown !== null && !workspace.closedByPlugin) workspace.dismissedFor = workspace.shown;
-  workspace.shown = shown;
-  workspace.closedByPlugin = false;
-
-  const agentId = currentAgentId(state);
-  if (!agentId) return;
-  if (workspace.dismissedFor !== null && workspace.dismissedFor !== agentId) workspace.dismissedFor = null;
-  if (tab) {
-    // Unpinned, the sidebar is a peek. It stays until focus leaves it.
-    if (!isPinned()) {
-      if (state.focusedPaneId === tab.paneId) workspace.awaitingFocus = false;
-      else if (!workspace.awaitingFocus) hide(workspace, state, tab.id);
-    } else if (shown !== agentId) {
-      openSidebar(workspace, agentId, "background");
-    }
+  if (!sessionId) {
+    if (tab && workspace.wide) closeOverview(workspace, tab.id);
     return;
   }
-  if (isPinned() && workspace.wide && workspace.dismissedFor !== agentId) {
-    openSidebar(workspace, agentId, "background");
+  if (!isPinned(workspaceId, sessionId)) {
+    if (tab && state.focusedPaneId === tab.paneId) workspace.awaitingFocus = false;
+    else if (tab && !workspace.awaitingFocus) closeOverview(workspace, tab.id);
+    return;
+  }
+  if (!tab && workspace.wide && workspace.dismissedFor !== sessionId) {
+    openSidebar(workspace, state, "background");
   }
 }
 
-/** The header button rendered in this workspace. On a wide layout, that is when its sidebar opens by itself. */
 export function noteHeaderShown(workspaceId: string, compact: boolean): void {
   const workspace = workspaces.get(workspaceId);
   if (!workspace || workspace.wide === !compact) return;
@@ -115,93 +114,88 @@ export function noteHeaderShown(workspaceId: string, compact: boolean): void {
   sync(workspace);
 }
 
-/** The header button and the Command Center item: bring the current session's sidebar up, or put it away. */
 export function toggleSidebar(workspaceId: string): void {
   const workspace = workspaces.get(workspaceId);
   if (!workspace) return;
-  const state = workspace.layout.get();
-  const agentId = currentAgentId(state);
-  if (!agentId) return;
-  const tab = overviewTab(state);
-  if (tab) {
-    workspace.dismissedFor = agentId;
-    hide(workspace, state, tab.id);
-    return;
+  const state = readSidebar(workspace.layout.get());
+  if (!state.sessionId) return;
+  if (state.tab) {
+    workspace.dismissedFor = state.sessionId;
+    closeOverview(workspace, state.tab.id);
+  } else {
+    workspace.dismissedFor = null;
+    openSidebar(workspace, state, "reveal");
   }
-  workspace.dismissedFor = null;
-  openSidebar(workspace, agentId, "reveal");
 }
 
-/** Follows every workspace of this host: each session's sidebar is open when pinned, and nothing else decides it. */
 export function installSidebar(
   client: PluginClientContext,
   headerIcon: ComponentType<PluginButtonIconProps>,
 ): () => void {
   let disposed = false;
   let releaseListing = () => {};
-  const stopPin = subscribePinned(() => {
-    for (const workspace of workspaces.values()) {
-      // Pinning asks for the sidebar, whatever the user closed while it was a peek.
-      if (isPinned()) workspace.dismissedFor = null;
-      sync(workspace);
-    }
+  const owned = new Set<string>();
+  const stopPin = subscribePinned((id) => {
+    if (!owned.has(id)) return;
+    const workspace = workspaces.get(id);
+    if (!workspace) return;
+    workspace.dismissedFor = null;
+    sync(workspace);
   });
 
   const watch = (workspaceId: string) => {
     if (disposed || workspaces.has(workspaceId)) return;
-    const workspace: Workspace = {
-      layout: client.workspaceLayout(workspaceId),
-      attachment: null,
-      wide: false,
-      opening: false,
-      shown: null,
-      closedByPlugin: false,
-      dismissedFor: null,
-      awaitingFocus: false,
-    };
-    workspaces.set(workspaceId, workspace);
-    let visible = currentAgentId(workspace.layout.get()) !== null;
+    const layout = client.workspaceLayout(workspaceId);
+    const state = readSidebar(layout.get());
+    const visible = state.sessionId !== null;
     const registration = client.addHeaderButton({
       id: OVERVIEW_PANEL,
       workspaceId,
       button: {
-        title: BUTTON_TITLE,
+        title: "会话概览",
         icon: headerIcon,
-        // Only a workspace with an agent chat open has a session to show.
         visible,
         behavior: { kind: "action", onPress: () => toggleSidebar(workspaceId) },
       },
     });
-    const stopLayout = workspace.layout.subscribe(() => {
-      const nextVisible = currentAgentId(workspace.layout.get()) !== null;
-      if (visible !== nextVisible) {
-        visible = nextVisible;
-        registration.update({ visible });
-      }
-      sync(workspace);
-    });
-    workspace.attachment = { registration, stopLayout };
-    sync(workspace);
+    const workspace: Workspace = {
+      layout,
+      registration,
+      stopLayout: () => {},
+      visible,
+      wide: false,
+      opening: false,
+      awaitingFocus: false,
+      wasOpen: false,
+      view: { sessionId: null, agentId: null, standalone: false },
+      dismissedFor: null,
+    };
+    owned.add(workspaceId);
+    workspaces.set(workspaceId, workspace);
+    workspace.stopLayout = layout.subscribe(() => sync(workspace));
+    sync(workspace, state);
   };
 
   const unwatch = (workspaceId: string) => {
+    if (!owned.delete(workspaceId)) return;
     const workspace = workspaces.get(workspaceId);
     if (!workspace) return;
-    workspace.attachment?.stopLayout();
-    workspace.attachment?.registration.remove();
     workspaces.delete(workspaceId);
+    resetPeek(workspaceId);
+    workspace.stopLayout();
+    workspace.registration.remove();
   };
 
-  void Promise.resolve()
-    .then(() => client.paseo.workspaces.list({ subscribe: {} }))
-    .then((listing) => {
+  void client.paseo.workspaces.list({ subscribe: {} })
+    .then(({ entries, subscription }) => {
       if (disposed) {
-        void listing.subscription.release().catch(() => {});
+        void subscription.release().catch(() => {});
         return;
       }
-      for (const workspace of listing.entries) watch(workspace.id);
-      const stopObserver = listing.subscription.subscribe({
+      let replayed = false;
+      const stopObserver = subscription.subscribe({
         snapshot: (snapshot) => {
+          replayed = true;
           for (const workspace of snapshot.entries) watch(workspace.id);
         },
         update: (message) => {
@@ -212,8 +206,9 @@ export function installSidebar(
       });
       releaseListing = () => {
         stopObserver();
-        void listing.subscription.release().catch(() => {});
+        void subscription.release().catch(() => {});
       };
+      if (!replayed) for (const workspace of entries) watch(workspace.id);
     })
     .catch(() => {});
 
@@ -221,6 +216,6 @@ export function installSidebar(
     disposed = true;
     releaseListing();
     stopPin();
-    for (const workspaceId of [...workspaces.keys()]) unwatch(workspaceId);
+    for (const workspaceId of owned) unwatch(workspaceId);
   };
 }

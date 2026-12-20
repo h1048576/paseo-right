@@ -1,32 +1,73 @@
 import type { PluginPaseoApi } from "@getpaseo/plugin/client";
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
-type AgentHandle = ReturnType<PluginPaseoApi["agents"]["ref"]>;
-/** The daemon's full agent record. `useAgent` caches most of it, but not usage. */
-export type AgentSnapshot = NonNullable<ReturnType<AgentHandle["current"]>>;
+type Agent = NonNullable<ReturnType<ReturnType<PluginPaseoApi["agents"]["ref"]>["current"]>>;
+export type ContextUsage = Pick<NonNullable<Agent["lastUsage"]>, "contextWindowUsedTokens" | "contextWindowMaxTokens">;
 
-function listAgents(paseo: PluginPaseoApi, workspaceId: string) {
-  return paseo.agents.list({ subscribe: {}, filter: { workspaceId } });
-}
-
-interface WorkspaceWatch {
-  readonly paseo: PluginPaseoApi;
-  readonly workspaceId: string;
-  readonly snapshots: Map<string, AgentSnapshot>;
+interface Entry {
+  usage: ContextUsage | null;
   readonly listeners: Set<() => void>;
-  /** How many mounted panels read this workspace. The agent stream runs while at least one does. */
-  users: number;
-  /** Bumped whenever the stream starts or stops, so a late listing attaches only to the run that asked for it. */
-  epoch: number;
-  /** Resolves once the stream is live, or once it failed to start. Never rejects. */
-  live: Promise<void>;
-  stop: (() => void) | null;
+  revision: number;
 }
 
-const watches = new WeakMap<PluginPaseoApi, Map<string, WorkspaceWatch>>();
+interface Watch {
+  readonly entries: Map<string, Entry>;
+  stop?: () => void;
+}
 
-/** One watch per workspace and host, even if this module is evaluated more than once. */
-function watchFor(paseo: PluginPaseoApi, workspaceId: string): WorkspaceWatch {
+const watches = new WeakMap<PluginPaseoApi, Map<string, Watch>>();
+
+function publish(entry: Entry, usage: Agent["lastUsage"] | null): void {
+  entry.revision++;
+  const used = usage?.contextWindowUsedTokens;
+  const max = usage?.contextWindowMaxTokens;
+  if (used === entry.usage?.contextWindowUsedTokens && max === entry.usage?.contextWindowMaxTokens) return;
+  entry.usage = usage ? { contextWindowUsedTokens: used, contextWindowMaxTokens: max } : null;
+  for (const listener of entry.listeners) listener();
+}
+
+function refresh(paseo: PluginPaseoApi, watch: Watch, id: string, entry: Entry): void {
+  const revision = entry.revision;
+  void paseo.agents.ref(id).refresh().then((result) => {
+    // A stream update received while fetching is newer than the request.
+    if (result && watch.entries.get(id) === entry && revision === entry.revision) {
+      publish(entry, result.agent.lastUsage);
+    }
+  }).catch(() => {});
+}
+
+async function start(paseo: PluginPaseoApi, workspaceId: string, watch: Watch): Promise<void> {
+  const { subscription } = await paseo.agents.list({ subscribe: {}, filter: { workspaceId } });
+  const release = () => void subscription.release().catch(() => {});
+  if (!watch.entries.size) return release();
+  try {
+    // The subscription replays its current snapshot and buffered updates on attachment.
+    const stop = subscription.subscribe({
+      snapshot({ entries }) {
+        for (const [id, entry] of watch.entries) {
+          const usage = entries.find(({ agent }) => agent.id === id)?.agent.lastUsage;
+          if (usage?.contextWindowUsedTokens != null && usage.contextWindowMaxTokens != null) publish(entry, usage);
+          else refresh(paseo, watch, id, entry);
+        }
+      },
+      update(message) {
+        if (message.type !== "agent_update") return;
+        const change = message.payload;
+        const entry = watch.entries.get(change.kind === "upsert" ? change.agent.id : change.agentId);
+        if (entry) publish(entry, change.kind === "upsert" ? change.agent.lastUsage : null);
+      },
+    });
+    watch.stop = () => {
+      stop();
+      release();
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+function subscribe(paseo: PluginPaseoApi, workspaceId: string, agentId: string, listener: () => void) {
   let byWorkspace = watches.get(paseo);
   if (!byWorkspace) {
     byWorkspace = new Map();
@@ -34,104 +75,45 @@ function watchFor(paseo: PluginPaseoApi, workspaceId: string): WorkspaceWatch {
   }
   let watch = byWorkspace.get(workspaceId);
   if (!watch) {
-    watch = {
-      paseo,
-      workspaceId,
-      snapshots: new Map(),
-      listeners: new Set(),
-      users: 0,
-      epoch: 0,
-      live: Promise.resolve(),
-      stop: null,
-    };
+    watch = { entries: new Map() };
     byWorkspace.set(workspaceId, watch);
   }
-  return watch;
-}
-
-function notify(watch: WorkspaceWatch): void {
-  for (const listener of watch.listeners) listener();
-}
-
-function acquire(watch: WorkspaceWatch): void {
-  watch.users += 1;
-  if (watch.users > 1) return;
-  const epoch = ++watch.epoch;
-  let markLive: () => void = () => {};
-  watch.live = new Promise<void>((resolve) => {
-    markLive = resolve;
-  });
-  void listAgents(watch.paseo, watch.workspaceId)
-    .then((listing) => {
-      // Stopped, or stopped and restarted, while the daemon answered.
-      if (watch.epoch !== epoch) {
-        void listing.subscription.release().catch(() => {});
-        return;
-      }
-      const stopObserver = listing.subscription.subscribe({
-        snapshot() {},
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          if (message.payload.kind === "upsert") watch.snapshots.set(message.payload.agent.id, message.payload.agent);
-          else watch.snapshots.delete(message.payload.agentId);
-          notify(watch);
-        },
+  let entry = watch.entries.get(agentId);
+  if (!entry) {
+    entry = { usage: null, revision: 0, listeners: new Set() };
+    watch.entries.set(agentId, entry);
+    if (watch.stop) refresh(paseo, watch, agentId, entry);
+    else if (watch.entries.size === 1) {
+      const active = watch;
+      void start(paseo, workspaceId, active).catch(() => {
+        active.stop = () => {};
+        for (const [id, item] of active.entries) refresh(paseo, active, id, item);
       });
-      watch.stop = () => {
-        stopObserver();
-        void listing.subscription.release().catch(() => {});
-      };
-      markLive();
-    })
-    .catch(() => {
-      if (watch.epoch === epoch) markLive();
+    }
+  }
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+    if (entry.listeners.size) return;
+    // A session switch replaces the subscriber in the same commit. Reuse the open stream.
+    void Promise.resolve().then(() => {
+      if (entry.listeners.size || watch.entries.get(agentId) !== entry) return;
+      watch.entries.delete(agentId);
+      if (watch.entries.size) return;
+      byWorkspace.delete(workspaceId);
+      watch.stop?.();
     });
+  };
 }
 
-function release(watch: WorkspaceWatch): void {
-  watch.users -= 1;
-  if (watch.users > 0) return;
-  watch.epoch += 1;
-  watch.stop?.();
-  watch.stop = null;
-  watch.snapshots.clear();
-}
-
-/** The agent's live record: read once, then kept current by the daemon's own agent stream. */
-export function useAgentSnapshot(paseo: PluginPaseoApi, workspaceId: string, agentId: string): AgentSnapshot | null {
-  const watch = useMemo(() => watchFor(paseo, workspaceId), [paseo, workspaceId]);
-
-  useEffect(() => {
-    acquire(watch);
-    return () => release(watch);
-  }, [watch]);
-
-  useEffect(() => {
-    let active = true;
-    // Read only once the stream is live, so no update can fall between the read and the stream.
-    void watch.live
-      .then(async () => {
-        const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
-        if (active && agent) {
-          watch.snapshots.set(agent.id, agent);
-          notify(watch);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [paseo, watch, agentId]);
-
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      watch.listeners.add(listener);
-      return () => {
-        watch.listeners.delete(listener);
-      };
-    },
-    [watch],
+export function useContextUsage(paseo: PluginPaseoApi, workspaceId: string, agentId: string) {
+  const listen = useCallback(
+    (listener: () => void) => subscribe(paseo, workspaceId, agentId, listener),
+    [paseo, workspaceId, agentId],
   );
-  const getSnapshot = useCallback(() => watch.snapshots.get(agentId) ?? null, [watch, agentId]);
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const read = useCallback(
+    () => watches.get(paseo)?.get(workspaceId)?.entries.get(agentId)?.usage ?? null,
+    [paseo, workspaceId, agentId],
+  );
+  return useSyncExternalStore(listen, read, read);
 }
