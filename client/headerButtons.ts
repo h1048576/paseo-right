@@ -6,7 +6,7 @@ interface HeaderButton {
   readonly stopLayout: () => void;
 }
 
-/** A "概览" button on each workspace header. It knows the workspaces from the daemon's own list. */
+/** An icon-only overview button on each workspace header. It knows the workspaces from the daemon's own list. */
 export function installHeaderButtons(client: PluginClientContext): () => void {
   const buttons = new Map<string, HeaderButton>();
   let disposed = false;
@@ -21,7 +21,6 @@ export function installHeaderButtons(client: PluginClientContext): () => void {
       button: {
         title: "会话概览",
         icon: "PanelRight",
-        label: "概览",
         visible: currentAgentId(layout.get()) !== null,
         behavior: {
           kind: "action",
