@@ -10,6 +10,14 @@ import { listOpenAppsRpc, openAppNames, revealPathRpc, type EditorApp, type Open
 
 const OPEN_LABEL = "在文件资源管理器中打开";
 
+// Paseo renders the tab strip outside the plugin. Only a standalone overview marks its pane.
+const SIDEBAR_STYLE = `
+  [data-testid^="workspace-pane-"]:has([data-testid="paseo-right-standalone"])
+    > :first-child:has([data-testid="workspace-tabs-row"]) {
+    display: none !important;
+  }
+`;
+
 type Theme = PluginAgentPanelProps["theme"];
 type Colors = Theme["colors"];
 type Usage = AgentSnapshot["lastUsage"];
@@ -17,11 +25,8 @@ type Usage = AgentSnapshot["lastUsage"];
 interface Styles {
   root: ViewStyle;
   content: ViewStyle;
-  toolbar: ViewStyle;
   row: ViewStyle;
   main: ViewStyle;
-  texts: ViewStyle;
-  path: TextStyle;
   hint: TextStyle;
   label: TextStyle;
   value: TextStyle;
@@ -34,7 +39,6 @@ interface Styles {
 
 function useStyles(theme: Theme, compact: boolean): Styles {
   const { colors } = theme;
-  const code = Platform.select({ ios: "Menlo", default: "monospace" });
   return useMemo(() => {
     const gap = compact ? 8 : 10;
     return {
@@ -47,11 +51,8 @@ function useStyles(theme: Theme, compact: boolean): Styles {
         borderWidth: 1,
         borderRadius: 10,
       },
-      toolbar: { flexDirection: "row", justifyContent: "flex-end", marginBottom: -4 },
       row: { flexDirection: "row", alignItems: "center", gap },
       main: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap },
-      texts: { flex: 1, minWidth: 0, gap: 2 },
-      path: { color: colors.foreground, fontSize: theme.fontSize?.code ?? 12, fontFamily: code },
       hint: { color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 },
       label: { color: colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 },
       value: { color: colors.foreground, fontSize: theme.fontSize?.sm ?? 12, fontVariant: ["tabular-nums"] },
@@ -61,7 +62,7 @@ function useStyles(theme: Theme, compact: boolean): Styles {
       fill: { position: "absolute", left: 0, top: 3, height: 2, borderRadius: 1 },
       menuItem: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 6 },
     };
-  }, [colors, compact, code, theme.fontSize]);
+  }, [colors, compact, theme.fontSize]);
 }
 
 interface OtherDirectory {
@@ -94,20 +95,18 @@ function contextUsage(usage: Usage | undefined): { used: number | null; max: num
 }
 
 /** Pinned by default: the sidebar stays and follows the session. Unpinned it is a peek that goes away with focus. */
-function PinButton({ styles, colors }: { styles: Styles; colors: Colors }) {
+function PinButton({ colors }: { colors: Colors }) {
   const [pinned, setPinned] = usePinned();
   return (
-    <View style={styles.toolbar}>
-      <Pressable
-        onPress={() => setPinned(!pinned)}
-        hitSlop={8}
-        accessibilityRole="button"
-        accessibilityLabel={pinned ? "取消固定" : "固定侧栏"}
-        style={{ padding: 2 }}
-      >
-        <Icon name={pinned ? "Pin" : "PinOff"} size={14} color={pinned ? colors.foreground : colors.foregroundMuted} />
-      </Pressable>
-    </View>
+    <Pressable
+      onPress={() => setPinned(!pinned)}
+      hitSlop={4}
+      accessibilityRole="button"
+      accessibilityLabel={pinned ? "取消固定" : "固定侧栏"}
+      style={{ padding: 2 }}
+    >
+      <Icon name={pinned ? "Pin" : "PinOff"} size={14} color={pinned ? colors.foreground : colors.foregroundMuted} />
+    </Pressable>
   );
 }
 
@@ -161,24 +160,20 @@ function PathRow({ styles, colors, agentId, cwd, others, editors }: PathRowProps
           style={styles.main}
         >
           <Icon name="Folder" size={16} color={colors.foreground} />
-          <View style={styles.texts}>
-            <Text style={styles.path} numberOfLines={2}>
-              {cwd}
-            </Text>
-            <Text style={styles.hint} numberOfLines={1}>
-              {OPEN_LABEL}
-            </Text>
-          </View>
+          <Text style={[styles.hint, { flexShrink: 1 }]} numberOfLines={1}>
+            {OPEN_LABEL}
+          </Text>
         </Pressable>
         <Pressable
           onPress={() => setMenuOpen((value) => !value)}
-          hitSlop={8}
+          hitSlop={4}
           accessibilityRole="button"
           accessibilityLabel="更多路径操作"
           style={{ padding: 2 }}
         >
           <Icon name={menuOpen ? "ChevronUp" : "ChevronDown"} size={16} color={colors.foregroundMuted} />
         </Pressable>
+        <PinButton colors={colors} />
       </View>
       {menuOpen ? (
         <View style={{ marginTop: 4 }}>
@@ -257,6 +252,10 @@ export function OverviewPanel({ theme, layout, workspaceId, params, tab }: Plugi
   const agent = useAgent(agentId, ({ id, cwd }) => ({ id, cwd }));
   const workspace = useWorkspace(workspaceId, ({ directory, projectRootPath }) => ({ directory, projectRootPath }));
   const usage = useAgentSnapshot(usePaseo(), workspaceId, agentId)?.lastUsage;
+  const standalone = useWorkspaceLayout(workspaceId, (state) =>
+    state.panes.some((pane) => pane.kind === "main" && pane.tabIds.length === 1 && pane.tabIds[0] === tab.id),
+  );
+  const hideTabs = Platform.OS === "web" && !layout.compact && standalone;
 
   // Tells the rest of the plugin how the layout names this panel, as `<plugin id>/overview`.
   const panelId = useWorkspaceLayout(workspaceId, (state) =>
@@ -282,29 +281,25 @@ export function OverviewPanel({ theme, layout, workspaceId, params, tab }: Plugi
     };
   }, [listApps]);
 
-  if (!agent) {
-    return (
-      <View style={styles.root}>
-        <Text style={[styles.hint, { padding: 12 }]}>会话不可用</Text>
-      </View>
-    );
-  }
-
   return (
-    <View style={styles.root}>
-      <ScrollView contentContainerStyle={styles.content}>
-        <PinButton styles={styles} colors={colors} />
-        <PathRow
-          styles={styles}
-          colors={colors}
-          agentId={agent.id}
-          cwd={agent.cwd}
-          others={otherDirectories(agent.cwd, workspace?.directory ?? "", workspace?.projectRootPath ?? "")}
-          editors={editors}
-        />
-        <View style={styles.divider} />
-        <ContextRow styles={styles} colors={colors} usage={usage} />
-      </ScrollView>
+    <View style={styles.root} testID={hideTabs ? "paseo-right-standalone" : undefined}>
+      {hideTabs ? <style>{SIDEBAR_STYLE}</style> : null}
+      {agent ? (
+        <ScrollView contentContainerStyle={styles.content}>
+          <PathRow
+            styles={styles}
+            colors={colors}
+            agentId={agent.id}
+            cwd={agent.cwd}
+            others={otherDirectories(agent.cwd, workspace?.directory ?? "", workspace?.projectRootPath ?? "")}
+            editors={editors}
+          />
+          <View style={styles.divider} />
+          <ContextRow styles={styles} colors={colors} usage={usage} />
+        </ScrollView>
+      ) : (
+        <Text style={[styles.hint, { padding: 12 }]}>会话不可用</Text>
+      )}
     </View>
   );
 }
