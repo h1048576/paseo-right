@@ -5,8 +5,11 @@ import { Platform, Pressable, Text, View, type TextStyle, type ViewStyle } from 
 import { useAgentSnapshot, type AgentSnapshot } from "./agent-watch";
 import { contextLevel, formatTokens, samePath } from "./format";
 import { rememberOverviewPanel } from "./layout";
-import { revealPathRpc, type RevealTarget } from "../shared/rpc";
+import { usePinned } from "./pin";
+import { listOpenAppsRpc, openAppNames, revealPathRpc, type EditorApp, type OpenApp, type RevealTarget } from "../shared/rpc";
 
+/** The tab, the Command Center item and the header button all carry this glyph. */
+export const OVERVIEW_ICON = "SquareMenu";
 export const OVERVIEW_TITLE = "概览";
 const OPEN_LABEL = "在文件资源管理器中打开";
 
@@ -17,6 +20,7 @@ type Usage = AgentSnapshot["lastUsage"];
 interface Styles {
   root: ViewStyle;
   content: ViewStyle;
+  toolbar: ViewStyle;
   row: ViewStyle;
   main: ViewStyle;
   texts: ViewStyle;
@@ -46,6 +50,7 @@ function useStyles(theme: Theme, compact: boolean): Styles {
         borderWidth: 1,
         borderRadius: 10,
       },
+      toolbar: { flexDirection: "row", justifyContent: "flex-end", marginBottom: -4 },
       row: { flexDirection: "row", alignItems: "center", gap },
       main: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap },
       texts: { flex: 1, minWidth: 0, gap: 2 },
@@ -91,17 +96,45 @@ function contextUsage(usage: Usage | undefined): { used: number | null; max: num
   return { used, max, percent };
 }
 
-function PathRow({ styles, colors, agentId, cwd, others }: { styles: Styles; colors: Colors; agentId: string; cwd: string; others: readonly OtherDirectory[] }) {
+/** Pinned by default: the sidebar stays and follows the session. Unpinned it is a peek that goes away with focus. */
+function PinButton({ styles, colors }: { styles: Styles; colors: Colors }) {
+  const [pinned, setPinned] = usePinned();
+  return (
+    <View style={styles.toolbar}>
+      <Pressable
+        onPress={() => setPinned(!pinned)}
+        hitSlop={8}
+        accessibilityRole="button"
+        accessibilityLabel={pinned ? "取消固定" : "固定侧栏"}
+        style={{ padding: 2 }}
+      >
+        <Icon name={pinned ? "Pin" : "PinOff"} size={14} color={pinned ? colors.foreground : colors.foregroundMuted} />
+      </Pressable>
+    </View>
+  );
+}
+
+interface PathRowProps {
+  styles: Styles;
+  colors: Colors;
+  agentId: string;
+  cwd: string;
+  others: readonly OtherDirectory[];
+  /** The editors found where the daemon runs, which is where the folder opens. */
+  editors: readonly EditorApp[];
+}
+
+function PathRow({ styles, colors, agentId, cwd, others, editors }: PathRowProps) {
   const toast = useToast();
   const reveal = useRpc(revealPathRpc);
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const openDirectory = async (target: RevealTarget) => {
+  const openDirectory = async (target: RevealTarget, app: OpenApp = "files") => {
     setMenuOpen(false);
     setBusy(true);
     try {
-      const result = await reveal({ agentId, target });
+      const result = await reveal({ agentId, target, app });
       if (!result.ok) toast.error(result.error);
     } catch {
       toast.error("无法打开目录");
@@ -152,6 +185,18 @@ function PathRow({ styles, colors, agentId, cwd, others }: { styles: Styles; col
       </View>
       {menuOpen ? (
         <View style={{ marginTop: 4 }}>
+          {editors.map((app) => (
+            <Pressable
+              key={app}
+              disabled={busy}
+              onPress={() => void openDirectory("cwd", app)}
+              accessibilityRole="button"
+              style={styles.menuItem}
+            >
+              <Icon name="AppWindow" size={14} color={colors.foregroundMuted} />
+              <Text style={styles.hint}>用 {openAppNames[app]} 打开</Text>
+            </Pressable>
+          ))}
           <Pressable onPress={() => void copyPath()} accessibilityRole="button" style={styles.menuItem}>
             <Icon name="Copy" size={14} color={colors.foregroundMuted} />
             <Text style={styles.hint}>复制路径</Text>
@@ -211,13 +256,12 @@ function ContextRow({ styles, colors, usage }: { styles: Styles; colors: Colors;
 export function OverviewPanel({ theme, layout, workspaceId, params, tab }: PluginAgentPanelProps) {
   const { colors } = theme;
   const styles = useStyles(theme, layout.compact);
-  const { setTitle } = tab;
   const agentId = params.agentId;
-  const agent = useAgent(agentId, ({ id, title, cwd }) => ({ id, title, cwd }));
+  const agent = useAgent(agentId, ({ id, cwd }) => ({ id, cwd }));
   const workspace = useWorkspace(workspaceId, ({ directory, projectRootPath }) => ({ directory, projectRootPath }));
   const usage = useAgentSnapshot(usePaseo(), workspaceId, agentId)?.lastUsage;
 
-  // Lets the header button and the Command Center item find this panel among the workspace's tabs.
+  // Tells the rest of the plugin how the layout names this panel, as `<plugin id>/overview`.
   const panelId = useWorkspaceLayout(workspaceId, (state) =>
     state.tabs.find((item) => item.id === tab.id)?.panelId ?? null,
   );
@@ -225,11 +269,21 @@ export function OverviewPanel({ theme, layout, workspaceId, params, tab }: Plugi
     if (panelId) rememberOverviewPanel(panelId);
   }, [panelId]);
 
-  // One tab per session, so each tab is named after its session.
-  const title = agent?.title ?? null;
+  // Which editors there are is a fact about the machine the daemon runs on, read once per mount.
+  const listApps = useRpc(listOpenAppsRpc);
+  const [editors, setEditors] = useState<readonly EditorApp[]>([]);
   useEffect(() => {
-    setTitle(title ? `${OVERVIEW_TITLE} · ${title}` : null);
-  }, [setTitle, title]);
+    let current = true;
+    void listApps({}).then(
+      (result) => {
+        if (current) setEditors(result.apps);
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [listApps]);
 
   if (!agent) {
     return (
@@ -242,12 +296,14 @@ export function OverviewPanel({ theme, layout, workspaceId, params, tab }: Plugi
   return (
     <View style={styles.root}>
       <ScrollView contentContainerStyle={styles.content}>
+        <PinButton styles={styles} colors={colors} />
         <PathRow
           styles={styles}
           colors={colors}
           agentId={agent.id}
           cwd={agent.cwd}
           others={otherDirectories(agent.cwd, workspace?.directory ?? "", workspace?.projectRootPath ?? "")}
+          editors={editors}
         />
         <View style={styles.divider} />
         <ContextRow styles={styles} colors={colors} usage={usage} />

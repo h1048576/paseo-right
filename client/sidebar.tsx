@@ -189,14 +189,14 @@ export function installSidebar(client: PluginClientContext): () => void {
         void listing.subscription.release().catch(() => {});
         return;
       }
-      for (const workspace of listing.entries) show(workspace.id);
+      for (const workspace of listing.entries) watch(workspace.id);
       const stopObserver = listing.subscription.subscribe({
         snapshot: (snapshot) => {
-          for (const workspace of snapshot.entries) show(workspace.id);
+          for (const workspace of snapshot.entries) watch(workspace.id);
         },
         update: (message) => {
           if (message.type !== "workspace_update") return;
-          if (message.payload.kind === "upsert") show(message.payload.workspace.id);
+          if (message.payload.kind === "upsert") watch(message.payload.workspace.id);
           else unwatch(message.payload.id);
         },
       });
@@ -206,8 +206,6 @@ export function installSidebar(client: PluginClientContext): () => void {
       };
     })
     .catch(() => {});
-
-  const show = watch;
 
   return () => {
     disposed = true;
