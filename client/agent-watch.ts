@@ -12,12 +12,25 @@ interface Entry {
 
 interface Watch {
   readonly entries: Map<string, Entry>;
+  readonly latest: Map<string, ContextUsage>;
   stop?: () => void;
 }
 
 const watches = new WeakMap<PluginPaseoApi, Map<string, Watch>>();
 
-function publish(entry: Entry, usage: Agent["lastUsage"] | null): void {
+function remember(watch: Watch, id: string, usage: Agent["lastUsage"] | null): void {
+  const used = usage?.contextWindowUsedTokens;
+  const max = usage?.contextWindowMaxTokens;
+  if (used == null || max == null) {
+    watch.latest.delete(id);
+    return;
+  }
+  const previous = watch.latest.get(id);
+  if (previous?.contextWindowUsedTokens === used && previous.contextWindowMaxTokens === max) return;
+  watch.latest.set(id, { contextWindowUsedTokens: used, contextWindowMaxTokens: max });
+}
+
+function publish(entry: Entry, usage: ContextUsage | null | undefined): void {
   entry.revision++;
   const used = usage?.contextWindowUsedTokens;
   const max = usage?.contextWindowMaxTokens;
@@ -44,17 +57,26 @@ async function start(paseo: PluginPaseoApi, workspaceId: string, watch: Watch): 
     // The subscription replays its current snapshot and buffered updates on attachment.
     const stop = subscription.subscribe({
       snapshot({ entries }) {
+        // Retain only the two counters while this workspace stream is attached.
+        watch.latest.clear();
+        for (const { agent } of entries) remember(watch, agent.id, agent.lastUsage);
         for (const [id, entry] of watch.entries) {
-          const usage = entries.find(({ agent }) => agent.id === id)?.agent.lastUsage;
-          if (usage?.contextWindowUsedTokens != null && usage.contextWindowMaxTokens != null) publish(entry, usage);
-          else refresh(paseo, watch, id, entry);
+          const usage = watch.latest.get(id);
+          if (usage) publish(entry, usage);
+          else {
+            entry.revision++;
+            refresh(paseo, watch, id, entry);
+          }
         }
       },
       update(message) {
         if (message.type !== "agent_update") return;
         const change = message.payload;
-        const entry = watch.entries.get(change.kind === "upsert" ? change.agent.id : change.agentId);
-        if (entry) publish(entry, change.kind === "upsert" ? change.agent.lastUsage : null);
+        const id = change.kind === "upsert" ? change.agent.id : change.agentId;
+        const usage = change.kind === "upsert" ? change.agent.lastUsage : null;
+        remember(watch, id, usage);
+        const entry = watch.entries.get(id);
+        if (entry) publish(entry, usage);
       },
     });
     watch.stop = () => {
@@ -75,17 +97,19 @@ function subscribe(paseo: PluginPaseoApi, workspaceId: string, agentId: string, 
   }
   let watch = byWorkspace.get(workspaceId);
   if (!watch) {
-    watch = { entries: new Map() };
+    watch = { entries: new Map(), latest: new Map() };
     byWorkspace.set(workspaceId, watch);
   }
   let entry = watch.entries.get(agentId);
   if (!entry) {
-    entry = { usage: null, revision: 0, listeners: new Set() };
+    entry = { usage: watch.latest.get(agentId) ?? null, revision: 0, listeners: new Set() };
     watch.entries.set(agentId, entry);
-    if (watch.stop) refresh(paseo, watch, agentId, entry);
-    else if (watch.entries.size === 1) {
+    if (watch.stop) {
+      if (!entry.usage) refresh(paseo, watch, agentId, entry);
+    } else if (watch.entries.size === 1) {
       const active = watch;
       void start(paseo, workspaceId, active).catch(() => {
+        active.latest.clear();
         active.stop = () => {};
         for (const [id, item] of active.entries) refresh(paseo, active, id, item);
       });
@@ -112,7 +136,10 @@ export function useContextUsage(paseo: PluginPaseoApi, workspaceId: string, agen
     [paseo, workspaceId, agentId],
   );
   const read = useCallback(
-    () => watches.get(paseo)?.get(workspaceId)?.entries.get(agentId)?.usage ?? null,
+    () => {
+      const watch = watches.get(paseo)?.get(workspaceId);
+      return watch?.entries.get(agentId)?.usage ?? watch?.latest.get(agentId) ?? null;
+    },
     [paseo, workspaceId, agentId],
   );
   return useSyncExternalStore(listen, read, read);

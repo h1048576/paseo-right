@@ -19,8 +19,8 @@ export function readSidebar(state: PluginWorkspaceLayoutState): SidebarLayout {
   let strays: string[] | undefined;
   let lastPaneId: string | null = null;
   let current: PluginLayoutTab | undefined;
-  let first: PluginLayoutTab | undefined;
-  let chats: Map<string, PluginLayoutTab> | undefined;
+  let active: PluginLayoutTab | undefined;
+  const firstActiveId = state.panes.find((pane) => pane.kind === "main" && pane.activeTabId)?.activeTabId;
 
   for (const item of state.tabs) {
     if (item.panelId === SIDEBAR_ID || item.panelId === LEGACY_ID) {
@@ -31,9 +31,20 @@ export function readSidebar(state: PluginWorkspaceLayoutState): SidebarLayout {
       } else {
         (strays ??= []).push(item.id);
       }
-    } else if (!current && (item.panelId === "paseo/agent" || item.panelId === "paseo/draft")) {
+    } else if (item.panelId === "paseo/agent" || item.panelId === "paseo/draft") {
       if (item.id === state.focusedTabId) current = item;
-      else if (item.paneId) (chats ??= new Map()).set(item.id, item);
+      else if (item.paneId && item.id === firstActiveId) active = item;
+    }
+  }
+  // The focused chat or the first active chat needs no tab index.
+  current ??= active;
+  let chats: Map<string, PluginLayoutTab> | undefined;
+  let first: PluginLayoutTab | undefined;
+  if (!current) {
+    for (const item of state.tabs) {
+      if (item.paneId && (item.panelId === "paseo/agent" || item.panelId === "paseo/draft")) {
+        (chats ??= new Map()).set(item.id, item);
+      }
     }
   }
   for (const pane of state.panes) {
